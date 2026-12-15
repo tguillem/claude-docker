@@ -86,6 +86,48 @@ invoked as — `codex-docker`, `claude-docker-bash`, and `claude-docker-npx` are
 `claude-docker`, and `codex-docker-build` is a symlink to `claude-docker-build` (either name
 builds the shared image).
 
+### Wayland and GPU access on Linux
+
+From a project directory, run a program in a separate container with the
+image's regular user and a read-only project tree. This launcher omits the
+agent configuration and session bus mounts.
+
+```bash
+claude-docker-gui ./my-program
+claude-docker-gui --gpu ./my-program
+claude-docker-gui --gpu --headless vainfo --display drm --device /dev/dri/renderD128
+```
+
+For an interactive agent, put `--gpu` before the agent arguments. These
+sessions keep the usual writable workspace and agent configuration mounts.
+
+```bash
+codex-docker --gpu
+claude-docker --gpu --resume
+codex-docker --gpu --headless resume
+```
+
+Inside that session, use `docker-gui PROGRAM [ARG ...]` to run a command as
+the image's regular user. It gets a temporary home and runtime directory.
+The agent still runs as container UID 0. The helper is mounted at launch,
+so no image rebuild is needed.
+
+```bash
+docker-gui vainfo --display drm --device "$DOCKER_GPU_DEVICE"
+docker-gui ./my-program "file with spaces"
+```
+
+Graphical GPU sessions open a nested Weston window on the host Wayland
+desktop. Add `--headless` immediately after `--gpu` to skip display forwarding.
+The host needs Weston for the window and `setpriv` for the agent helper.
+The optional `vainfo` examples check VA-API support.
+
+`--gpu` gives the container read/write access to one DRM render node.
+Set `CLAUDE_DOCKER_RENDER_NODE=/dev/dri/renderD129` on the host to select a
+different node. In rootless Docker the program's UID maps to a subordinate
+host UID. If access is denied, the helper prints the mapped UID and how to
+grant and revoke a device ACL. It never changes host permissions itself.
+
 ### Codex authentication
 
 Both tools share the image but keep separate config/auth. Codex stores everything under

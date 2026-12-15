@@ -1,11 +1,18 @@
 #!/bin/bash
-# Run a built GUI program in the shared image, without the agent config mounts.
-# From the host desktop, run claude-docker-gui ./my-program [args...] under ~/work.
-# WORK_ROOT overrides the read-only project tree. Only display access is forwarded.
+# Run a built program in the shared image, without the agent config mounts.
 set -eu
 
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+source "$SCRIPT_DIR/graphics.sh"
+gpu=0
+headless=0
+if [[ ${1:-} == --gpu ]]; then
+  gpu=1
+  shift
+  if [[ ${1:-} == --headless ]]; then headless=1; shift; fi
+fi
 if (( $# == 0 )); then
-  echo "Usage: ${0##*/} PROGRAM [ARG ...]" >&2
+  echo "Usage: ${0##*/} [--gpu [--headless]] PROGRAM [ARG ...]" >&2
   exit 2
 fi
 root=${WORK_ROOT:-"$HOME/work"}
@@ -14,46 +21,17 @@ if [[ $root != /* || ( $PWD != "$root" && $PWD != "$root/"* ) ]]; then
   echo "Run from within $root or set WORK_ROOT to your project directory." >&2
   exit 1
 fi
-socket=${WAYLAND_DISPLAY:-}
-if [[ -n $socket && $socket != /* && -n ${XDG_RUNTIME_DIR:-} ]]; then
-  socket=$XDG_RUNTIME_DIR/$socket
-fi
-if [[ $socket != /* || ! -S $socket ]]; then
-  echo "Run this from a terminal on the host Wayland desktop." >&2
-  exit 1
-fi
-
-# In rootless Docker, group 0 maps to the host user's primary group.
-# If the image's non-root user cannot connect, give it a nested display.
-# Only this temporary socket gets group write access.
-if [[ $(stat -Lc '%g:%A' "$socket") != "$(id -g)":?????w* ]]; then
-  if ! command -v weston >/dev/null; then
-    echo "Install weston on the host for a private Wayland window." >&2
-    exit 1
-  fi
-  name=claude-docker-$$
-  socket=${XDG_RUNTIME_DIR:?}/$name
-  echo "Using a nested Weston window for the container user." >&2
-  (umask 007; exec weston --backend=wayland --socket="$name" --no-config \
-    --idle-time=0 --width=1280 --height=800 --log=/dev/null) &
-  compositor=$!
-  trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
-  for ((i=0; i<100; i++)); do
-    [[ -S $socket ]] && break
-    kill -0 "$compositor" 2>/dev/null || break
-    sleep 0.05
-  done
-  if [[ ! -S $socket ]]; then
-    echo "Weston could not open a window on your desktop." >&2
-    exit 1
-  fi
-fi
+trap stop_weston EXIT
+prepare_graphics "$gpu" "$headless"
 
 args=()
 [[ -t 0 && -t 1 ]] && args+=(-it)
-for dir in /etc/alternatives /etc/fonts; do
-  [[ -d $dir ]] && args+=(-v "$dir:$dir:ro")
-done
+[[ -d /etc/alternatives ]] && args+=(-v /etc/alternatives:/etc/alternatives:ro)
+if (( gpu )); then
+  set -- "$HOME/.local/bin/docker-gui" "$@"
+else
+  set -- sh -ec 'XDG_RUNTIME_DIR=$(mktemp -d); export XDG_RUNTIME_DIR; exec "$@"' sh "$@"
+fi
 
 # On merged /usr systems the /usr mount can hide Docker's /sbin/docker-init.
 # Use the init binary in the mounted tree when available.
@@ -61,10 +39,7 @@ if [[ -x /usr/bin/docker-init ]]; then
   set -- /usr/bin/docker-init -- "$@"
 fi
 
-# Keep the image's regular user. Some applications (including VLC) refuse UID 0.
+# Keep the image's regular user.
 docker --context rootless run --rm --init=false --security-opt no-new-privileges \
   --group-add 0 -w "$PWD" -v "$root:$root:ro" -v /usr:/usr:ro \
-  --mount "type=bind,src=$socket,dst=/tmp/wayland-0,readonly" \
-  -e WAYLAND_DISPLAY=/tmp/wayland-0 -e XDG_SESSION_TYPE=wayland \
-  -e QT_QPA_PLATFORM=wayland "${args[@]}" claude-docker \
-  sh -ec 'XDG_RUNTIME_DIR=$(mktemp -d); export XDG_RUNTIME_DIR; exec "$@"' sh "$@"
+  "${GRAPHICS_ARGS[@]}" "${args[@]}" claude-docker "$@"
